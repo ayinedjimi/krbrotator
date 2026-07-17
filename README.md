@@ -1,6 +1,21 @@
-# krbrotator
+<div align="center">
 
-**Boîte à outils de rotation du mot de passe krbtgt pour Active Directory** — CLI + TUI, orchestration fiable, garde-fous de sécurité, distribuée en **un seul script PowerShell autonome**.
+# 🔑 krbrotator
+
+**Boîte à outils de rotation du mot de passe krbtgt pour Active Directory — CLI + TUI, orchestration fiable, distribuée en un seul script PowerShell autonome.**
+
+![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B%20%7C%207-5391FE?logo=powershell&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
+![Single File](https://img.shields.io/badge/Distribution-Single%20File-2ea44f)
+![Active Directory](https://img.shields.io/badge/Active_Directory-Kerberos-orange)
+![Security Tool](https://img.shields.io/badge/security-defensive-green)
+![License](https://img.shields.io/badge/License-MIT-yellow)
+
+<img src="docs/screenshots/01-menu-tui.svg" width="820" alt="krbrotator - menu interactif TUI"/>
+
+</div>
+
+---
 
 > KRBTGT est le compte qui signe/chiffre tous les tickets Kerberos (TGT) d'un domaine AD. Si son hash est compromis, un attaquant peut forger des **Golden Tickets** valides jusqu'à la rotation du mot de passe. La bonne pratique est de faire **deux réinitialisations successives**, espacées de la durée de vie maximale d'un TGT (~10h), pour invalider à la fois la clé courante (N) et la précédente (N-1), qu'Active Directory conserve toutes les deux.
 
@@ -119,6 +134,10 @@ Paramètres principaux :
 
 ## Double rotation fiable
 
+<div align="center">
+<img src="docs/screenshots/02-doublereset-run.svg" width="960" alt="krbrotator - garde-fous de confirmation et planification de la 2e rotation"/>
+</div>
+
 `-Mode DoubleReset` :
 
 1. Exécute la 1ʳᵉ réinitialisation immédiatement.
@@ -195,3 +214,11 @@ Le moteur embarqué est un script tiers de Jorge de Almeida Pinto, distribué se
 ## Avertissement
 
 Une rotation krbtgt mal réalisée (notamment sans respecter le délai entre les deux réinitialisations, ou sans validation préalable en environnement de test) peut casser l'authentification Kerberos de tout un domaine. **Testez toujours en pré-production d'abord.** Ce dépôt est fourni "en l'état", sans garantie d'aucune sorte — voir [LICENSE](LICENSE) et [NOTICE.md](NOTICE.md).
+
+---
+
+### Auteur
+
+**AYI NEDJIMI Consultants** — [github.com/ayinedjimi](https://github.com/ayinedjimi)
+
+D'autres outils d'audit et de sécurité Active Directory : [ADauditor](https://github.com/ayinedjimi/ADauditor) · [DelegationAudit-AD](https://github.com/ayinedjimi/DelegationAudit-AD) · [DCSyncAudit-AD](https://github.com/ayinedjimi/DCSyncAudit-AD) · [GoldenTicket-Detector](https://github.com/ayinedjimi/GoldenTicket-Detector) · [ntds-hibp-checker](https://github.com/ayinedjimi/ntds-hibp-checker)
