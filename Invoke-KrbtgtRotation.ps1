@@ -56,7 +56,7 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 Param(
-    [ValidateSet("Info", "Canary", "TestWhatIf", "TestReset", "ProdWhatIf", "ProdReset", "Monitor", "DoubleReset")]
+    [ValidateSet("Info", "Canary", "TestWhatIf", "TestReset", "ProdWhatIf", "ProdReset", "Monitor", "DoubleReset", "ScheduleRotation", "UnscheduleRotation")]
     [string]$Mode,
 
     [string]$DomainFQDN,
@@ -70,6 +70,13 @@ Param(
     [ValidateRange(1, 24)]
     [int]$WaitHoursBetweenResets = 10,
 
+    # Periodic rotation (recurring DoubleReset every N days via a standing scheduled task).
+    [ValidateRange(7, 3650)]
+    [int]$RotationIntervalDays = 90,
+    [ValidatePattern('^([01]\d|2[0-3]):[0-5]\d$')]
+    [string]$RotationTimeOfDay = "02:00",
+    [string]$PeriodicStateFile = (Join-Path (Join-Path $PSScriptRoot "Logs") "periodic-rotation-state.json"),
+
     [switch]$Force,
     [switch]$NonInteractive,
     [switch]$Json,
@@ -77,13 +84,21 @@ Param(
     [switch]$SkipElevationCheck,
     [switch]$SkipDAMembershipCheck,
 
+    # Force the console TUI menu instead of the default graphical GUI when launched with no arguments
+    # (useful over SSH/RDP sessions without a desktop, or plain remoting consoles).
+    [switch]$Tui,
+
     [string]$LogDirectory = (Join-Path $PSScriptRoot "Logs"),
     [string]$EnginePath = "",   # blank = materialize the embedded engine payload below (single-file mode)
     [string]$StateFile = (Join-Path (Join-Path $PSScriptRoot "Logs") "rotation-state.json"),
 
     # Internal use only: re-entry point for the scheduled 2nd pass. Not intended for direct/manual use.
     [switch]$Phase2,
-    [string]$Phase2TaskName
+    [string]$Phase2TaskName,
+
+    # Internal use only: set by the recurring periodic task when it fires a DoubleReset cycle,
+    # so Invoke-Rotation runs a Canary reachability check first and aborts loudly if AD isn't healthy.
+    [switch]$PeriodicRun
 )
 
 Set-StrictMode -Version Latest
@@ -107,7 +122,7 @@ $script:ModeMap = @{
     Monitor     = "monitorForGoldenTicket"
 }
 
-$script:DestructiveModes = @("TestReset", "ProdReset", "DoubleReset")
+$script:DestructiveModes = @("TestReset", "ProdReset", "DoubleReset", "ScheduleRotation")
 
 #region ---------- Embedded engine payload (single-file mode) ----------
 
@@ -8564,7 +8579,11 @@ function Register-Phase2Task {
         $commandParts += "-RODCList @($quotedRodcs)"
     }
 
-    $fullCommand = $commandParts -join " "
+    # Without the trailing "exit $LASTEXITCODE", powershell.exe -EncodedCommand "& 'script.ps1' ..."
+    # collapses ANY non-zero exit code from the inner script to a flat 1 - confirmed by direct testing.
+    # That would make Task Scheduler's "Last Run Result" (and anything else checking the exit code)
+    # unable to distinguish PreflightFailure/EngineFailure/PartialFailure from each other.
+    $fullCommand = ($commandParts -join " ") + "; exit `$LASTEXITCODE"
     $encodedCommand = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($fullCommand))
 
     $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encodedCommand"
@@ -8590,6 +8609,121 @@ function Unregister-Phase2Task {
     }
 }
 
+# Fixed (non-timestamped) name: re-registering replaces the existing periodic task instead of
+# stacking duplicates, and Unschedule/status lookups always know exactly what to look for.
+$script:PeriodicTaskName = "KrbtgtRotation-Periodic"
+
+function Register-PeriodicRotationTask {
+    $scriptPath = $PSCommandPath
+    $resolvedForestFQDN = if ([string]::IsNullOrWhiteSpace($ForestFQDN)) { $DomainFQDN } else { $ForestFQDN }
+    $timeParts = $RotationTimeOfDay -split ":"
+    $firstRunLocal = (Get-Date -Hour ([int]$timeParts[0]) -Minute ([int]$timeParts[1]) -Second 0)
+    if ($firstRunLocal -le (Get-Date)) { $firstRunLocal = $firstRunLocal.AddDays(1) }
+
+    # Same rationale as Register-Phase2Task: build a real PowerShell command and ship it via
+    # -EncodedCommand so arrays/quoting bind correctly regardless of what's in DomainFQDN/RODCList.
+    # -PeriodicRun tells this same script to run a Canary health check before touching production
+    # krbtgt credentials on an unattended, recurring, no-human-in-the-loop trigger.
+    $commandParts = @(
+        "& $(ConvertTo-PsSingleQuotedLiteral $scriptPath)"
+        "-PeriodicRun -Mode DoubleReset"
+        "-DomainFQDN $(ConvertTo-PsSingleQuotedLiteral $DomainFQDN)"
+        "-ForestFQDN $(ConvertTo-PsSingleQuotedLiteral $resolvedForestFQDN)"
+        "-Scope $(ConvertTo-PsSingleQuotedLiteral $Scope)"
+        "-WaitHoursBetweenResets $WaitHoursBetweenResets"
+        "-Force -NonInteractive -Json"
+        "-LogDirectory $(ConvertTo-PsSingleQuotedLiteral $LogDirectory)"
+        "-EnginePath $(ConvertTo-PsSingleQuotedLiteral $EnginePath)"
+        "-StateFile $(ConvertTo-PsSingleQuotedLiteral $StateFile)"
+        "-PeriodicStateFile $(ConvertTo-PsSingleQuotedLiteral $PeriodicStateFile)"
+    )
+    if ($MailLog) { $commandParts += "-MailLog" }
+    if ($Scope -eq "SpecificRODCs" -and $RODCList) {
+        $quotedRodcs = ($RODCList | ForEach-Object { ConvertTo-PsSingleQuotedLiteral $_ }) -join ","
+        $commandParts += "-RODCList @($quotedRodcs)"
+    }
+
+    # See Register-Phase2Task for why "; exit $LASTEXITCODE" is required here.
+    $fullCommand = ($commandParts -join " ") + "; exit `$LASTEXITCODE"
+    $encodedCommand = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($fullCommand))
+
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encodedCommand"
+    $trigger = New-ScheduledTaskTrigger -Daily -At $firstRunLocal -DaysInterval $RotationIntervalDays
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RunOnlyIfNetworkAvailable
+
+    Register-ScheduledTask -TaskName $script:PeriodicTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+
+    $state = [ordered]@{
+        enabled            = $true
+        domain             = $DomainFQDN
+        forest             = $resolvedForestFQDN
+        scope              = $Scope
+        rodcList           = $RODCList
+        rotationIntervalDays = $RotationIntervalDays
+        rotationTimeOfDay  = $RotationTimeOfDay
+        waitHoursBetweenResets = $WaitHoursBetweenResets
+        taskName           = $script:PeriodicTaskName
+        firstRunLocal      = $firstRunLocal.ToString("o")
+        configuredAtUtc    = ([DateTime]::UtcNow).ToString("o")
+    }
+    $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $PeriodicStateFile -Encoding UTF8
+
+    Write-Ok "Periodic rotation scheduled: every $RotationIntervalDays day(s) at $RotationTimeOfDay, next run $firstRunLocal (local)."
+    Write-Info "Each firing runs a Canary health check first, then a full DoubleReset cycle (reset now + 2nd reset in $WaitHoursBetweenResets h)."
+    Write-Info "The task runs as SYSTEM. Best reliability: create/verify it on the RWDC holding the PDC Emulator FSMO role."
+}
+
+function Unregister-PeriodicRotationTask {
+    try {
+        $existing = Get-ScheduledTask -TaskName $script:PeriodicTaskName -ErrorAction SilentlyContinue
+        if (-not $existing) {
+            Write-Warn "No periodic rotation task found (nothing to disable)."
+        } else {
+            Unregister-ScheduledTask -TaskName $script:PeriodicTaskName -Confirm:$false -ErrorAction Stop
+            Write-Ok "Periodic rotation task '$($script:PeriodicTaskName)' removed."
+        }
+    } catch {
+        Write-Err "Could not remove periodic rotation task: $($_.Exception.Message)"
+    }
+
+    if (Test-Path -LiteralPath $PeriodicStateFile) {
+        try {
+            $state = Get-Content -LiteralPath $PeriodicStateFile -Raw | ConvertFrom-Json
+            $state | Add-Member -NotePropertyName "enabled" -NotePropertyValue $false -Force
+            $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $PeriodicStateFile -Encoding UTF8
+        } catch { }
+    }
+}
+
+function Get-PeriodicRotationInfo {
+    $info = [ordered]@{
+        configured = $false
+        taskExists = $false
+        state      = $null
+        nextRunLocal = $null
+        lastRunLocal = $null
+        lastTaskResult = $null
+    }
+    if (Test-Path -LiteralPath $PeriodicStateFile) {
+        try {
+            $info.state = Get-Content -LiteralPath $PeriodicStateFile -Raw | ConvertFrom-Json
+            $info.configured = $true
+        } catch { }
+    }
+    try {
+        Get-ScheduledTask -TaskName $script:PeriodicTaskName -ErrorAction Stop | Out-Null
+        $info.taskExists = $true
+        $taskInfo = Get-ScheduledTaskInfo -TaskName $script:PeriodicTaskName -ErrorAction SilentlyContinue
+        if ($taskInfo) {
+            $info.nextRunLocal = $taskInfo.NextRunTime
+            $info.lastRunLocal = $taskInfo.LastRunTime
+            $info.lastTaskResult = $taskInfo.LastTaskResult
+        }
+    } catch { }
+    return [pscustomobject]$info
+}
+
 #endregion
 
 #region ---------- Rotation runner (shared by CLI, TUI, and Phase2 re-entry) ----------
@@ -8597,11 +8731,37 @@ function Unregister-Phase2Task {
 function Invoke-Rotation {
     param([Parameter(Mandatory)][string]$RunMode)
 
+    if ($RunMode -eq "UnscheduleRotation") {
+        if (-not $SkipElevationCheck -and -not (Test-IsElevated)) {
+            Write-Err "Not running elevated - required to manage scheduled tasks."
+            return @{ status = "PreflightFailure" }
+        }
+        Unregister-PeriodicRotationTask
+        return @{ status = "Completed" }
+    }
+
     if (-not (Test-Preflight)) {
         return @{ status = "PreflightFailure" }
     }
 
+    if ($RunMode -eq "ScheduleRotation") {
+        if (-not (Confirm-DestructiveAction -ModeLabel "ScheduleRotation (recurring, unattended DoubleReset every $RotationIntervalDays day(s) at $RotationTimeOfDay)" -DomainFQDN $DomainFQDN)) {
+            return @{ status = "Aborted" }
+        }
+        Register-PeriodicRotationTask
+        return @{ status = "Completed" }
+    }
+
     if ($RunMode -eq "DoubleReset") {
+        if ($PeriodicRun) {
+            Write-Section "Periodic rotation - pre-check (Canary)"
+            $canary = Invoke-Engine -EngineMode $script:ModeMap["Canary"]
+            if ($canary.status -eq "Failure") {
+                Write-Err "Canary replication check failed - aborting this periodic rotation cycle WITHOUT touching krbtgt. Investigate AD replication health before the next scheduled run."
+                return @{ status = "Failure"; canary = $canary }
+            }
+        }
+
         if (-not (Confirm-DestructiveAction -ModeLabel "DoubleReset (1st of 2 resets now, 2nd scheduled in $WaitHoursBetweenResets h)" -DomainFQDN $DomainFQDN)) {
             return @{ status = "Aborted" }
         }
@@ -8663,7 +8823,12 @@ function Show-MainMenu {
         Write-Host "   7) Double Reset         - reset now + auto-schedule the 2nd reset in $WaitHoursBetweenResets h (recommended)"
         Write-Host "   8) Golden Ticket monitor"
         Write-Host "   9) Check Phase-2 / rotation state"
-        Write-Host "   0) Configure target (domain/forest/scope) and options"
+        Write-Host ""
+        Write-Host "  Periodic rotation (recurring, unattended):" -ForegroundColor DarkGray
+        Write-Host "   P) Enable periodic rotation every $RotationIntervalDays day(s) at $RotationTimeOfDay"
+        Write-Host "   D) Disable periodic rotation"
+        Write-Host ""
+        Write-Host "   0) Configure target (domain/forest/scope/interval) and options"
         Write-Host "   Q) Quit"
         Write-Host ""
         $choice = Read-Host "Select an option"
@@ -8682,6 +8847,8 @@ function Show-MainMenu {
                 "7" { Invoke-Rotation -RunMode "DoubleReset"| Out-Null; Wait-MenuKeypress }
                 "8" { Invoke-Rotation -RunMode "Monitor"    | Out-Null; Wait-MenuKeypress }
                 "9" { Show-RotationState; Wait-MenuKeypress }
+                { $_ -in @("p","P") } { Invoke-Rotation -RunMode "ScheduleRotation"   | Out-Null; Wait-MenuKeypress }
+                { $_ -in @("d","D") } { Invoke-Rotation -RunMode "UnscheduleRotation" | Out-Null; Wait-MenuKeypress }
                 { $_ -in @("q","Q") } { return }
                 default { Write-Warn "Unknown option" }
             }
@@ -8717,24 +8884,489 @@ function Show-ConfigMenu {
     }
     $w = Read-Host "Wait hours between resets for DoubleReset [$WaitHoursBetweenResets]"
     if ($w -match '^\d+$') { $script:WaitHoursBetweenResets = [int]$w }
+    $i = Read-Host "Periodic rotation interval in days [$RotationIntervalDays]"
+    if ($i -match '^\d+$' -and [int]$i -ge 7) { $script:RotationIntervalDays = [int]$i }
+    $t = Read-Host "Periodic rotation time of day, HH:mm [$RotationTimeOfDay]"
+    if ($t -match '^([01]\d|2[0-3]):[0-5]\d$') { $script:RotationTimeOfDay = $t }
 }
 
 function Show-RotationState {
-    Write-Section "Rotation state"
+    Write-Section "Rotation state (DoubleReset)"
     $state = Get-RotationState
     if (-not $state) {
         Write-Info "No rotation state file found at $StateFile"
-        return
-    }
-    $state | Format-List | Out-Host
-    if ($state.phase2TaskName) {
-        try {
-            $task = Get-ScheduledTask -TaskName $state.phase2TaskName -ErrorAction Stop
-            Write-Ok "Scheduled task '$($state.phase2TaskName)' state: $($task.State)"
-        } catch {
-            Write-Warn "Scheduled task '$($state.phase2TaskName)' not found (may have already run and been cleaned up)"
+    } else {
+        $state | Format-List | Out-Host
+        if ($state.phase2TaskName) {
+            try {
+                $task = Get-ScheduledTask -TaskName $state.phase2TaskName -ErrorAction Stop
+                Write-Ok "Scheduled task '$($state.phase2TaskName)' state: $($task.State)"
+            } catch {
+                Write-Warn "Scheduled task '$($state.phase2TaskName)' not found (may have already run and been cleaned up)"
+            }
         }
     }
+
+    Write-Section "Periodic rotation schedule"
+    $periodic = Get-PeriodicRotationInfo
+    if (-not $periodic.taskExists) {
+        Write-Info "No periodic rotation task is currently scheduled."
+    } else {
+        Write-Ok "Periodic rotation task '$($script:PeriodicTaskName)' is registered."
+        if ($periodic.state) {
+            Write-Info "Domain: $($periodic.state.domain)  Scope: $($periodic.state.scope)  Every $($periodic.state.rotationIntervalDays) day(s) at $($periodic.state.rotationTimeOfDay)"
+        }
+        if ($periodic.nextRunLocal) { Write-Info "Next run: $($periodic.nextRunLocal)" }
+        if ($periodic.lastRunLocal) { Write-Info "Last run: $($periodic.lastRunLocal)  (last result code: $($periodic.lastTaskResult))" }
+    }
+}
+
+#endregion
+
+#region ---------- GUI (WinForms) ----------
+
+function Invoke-GuiChildAction {
+    # Runs one action in a fresh, isolated child process (same reasoning as Register-Phase2Task /
+    # Register-PeriodicRotationTask: arrays/quoting only bind correctly through a real parsed
+    # PowerShell command, not raw -File argv tokens) and streams its output into the log box live.
+    # Output is polled from redirected temp files on a WinForms Timer rather than via
+    # Register-ObjectEvent - .NET event callbacks don't reliably interleave with the WinForms
+    # message pump inside Application.Run() in a plain script, whereas a Timer tick always does.
+    param(
+        [Parameter(Mandatory)][hashtable]$Arguments,
+        [Parameter(Mandatory)][System.Windows.Forms.RichTextBox]$LogBox,
+        [Parameter(Mandatory)][System.Windows.Forms.Label]$StatusLabel,
+        [Parameter(Mandatory)][System.Windows.Forms.Button[]]$ButtonsToDisable,
+        [scriptblock]$OnCompleted
+    )
+
+    $parts = @("& $(ConvertTo-PsSingleQuotedLiteral $PSCommandPath)")
+    foreach ($key in $Arguments.Keys) {
+        $val = $Arguments[$key]
+        if ($val -is [bool]) {
+            if ($val) { $parts += "-$key" }
+        } elseif ($val -is [array]) {
+            if ($val.Count -gt 0) {
+                $quoted = ($val | ForEach-Object { ConvertTo-PsSingleQuotedLiteral "$_" }) -join ","
+                $parts += "-$key @($quoted)"
+            }
+        } elseif ($null -ne $val -and "$val" -ne "") {
+            $parts += "-$key $(ConvertTo-PsSingleQuotedLiteral "$val")"
+        }
+    }
+    $exitCodeFile = [IO.Path]::Combine($LogDirectory, "gui-action-$([guid]::NewGuid().ToString('N')).exitcode.txt")
+
+    # See Register-Phase2Task for why "; exit $LASTEXITCODE" is required here - otherwise the GUI's
+    # exit-code-based status coloring can't distinguish a real failure from a flattened generic 1.
+    # The child ALSO writes its own exit code to a marker file: under Windows PowerShell 5.1
+    # (confirmed by direct testing, not reproducible under PowerShell 7), reading $proc.ExitCode from
+    # inside a WinForms Timer tick on a redirected-stream process can come back empty even after
+    # HasExited/WaitForExit() - the marker file sidesteps that .NET/WinForms interop quirk entirely.
+    $fullCommand = ($parts -join " ") + "; Set-Content -LiteralPath $(ConvertTo-PsSingleQuotedLiteral $exitCodeFile) -Value `$LASTEXITCODE -Encoding ASCII; exit `$LASTEXITCODE"
+    $encodedCommand = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($fullCommand))
+
+    $outFile = [IO.Path]::Combine($LogDirectory, "gui-action-$([guid]::NewGuid().ToString('N')).out.log")
+    $errFile = [IO.Path]::Combine($LogDirectory, "gui-action-$([guid]::NewGuid().ToString('N')).err.log")
+    if (-not (Test-Path -LiteralPath $LogDirectory)) { New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null }
+
+    $proc = Start-Process -FilePath "powershell.exe" `
+        -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encodedCommand) `
+        -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
+        -WindowStyle Hidden -PassThru
+
+    foreach ($b in $ButtonsToDisable) { $b.Enabled = $false }
+    $StatusLabel.Text = "Exécution en cours (PID $($proc.Id))..."
+    $StatusLabel.ForeColor = [System.Drawing.Color]::DarkOrange
+
+    $appendLine = {
+        param($TextBox, [string]$Line)
+        if ([string]::IsNullOrEmpty($Line)) { return }
+        $color = [System.Drawing.Color]::Gainsboro
+        if ($Line -match '\[OK\]')        { $color = [System.Drawing.Color]::LightGreen }
+        elseif ($Line -match '\[WARN\]')  { $color = [System.Drawing.Color]::Khaki }
+        elseif ($Line -match '\[FAIL\]')  { $color = [System.Drawing.Color]::Salmon }
+        elseif ($Line -match '\[INFO\]')  { $color = [System.Drawing.Color]::LightSkyBlue }
+        elseif ($Line -match '^\s*>>')    { $color = [System.Drawing.Color]::Cyan }
+        elseif ($Line -match '(?i)error') { $color = [System.Drawing.Color]::Salmon }
+        $TextBox.SelectionStart = $TextBox.TextLength
+        $TextBox.SelectionLength = 0
+        $TextBox.SelectionColor = $color
+        $TextBox.AppendText("$Line`r`n")
+        $TextBox.ScrollToCaret()
+    }
+
+    $script:GuiOutPos = 0
+
+    # NOTE: stderr is intentionally NOT tailed live. When a child PowerShell process has no
+    # interactive console (hidden window + fully redirected streams, as here), Write-Host output
+    # is duplicated onto stderr as a raw CLIXML-serialized Information record - not plain text.
+    # Everything our own code writes via Write-Ok/Write-Warn/Write-Err/Write-Info already renders
+    # as clean plain text on STDOUT (confirmed), so stdout alone is what the log box streams from.
+    # stderr is only inspected once at the end, and only to flag a genuine (non-CLIXML) surprise.
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 400
+    $timer.Add_Tick({
+        try {
+            if (Test-Path -LiteralPath $outFile) {
+                $bytes = [IO.File]::ReadAllText($outFile)
+                if ($bytes.Length -gt $script:GuiOutPos) {
+                    $new = $bytes.Substring($script:GuiOutPos)
+                    $script:GuiOutPos = $bytes.Length
+                    foreach ($l in ($new -split "`r?`n")) { & $appendLine $LogBox $l }
+                }
+            }
+        } catch { }
+
+        if ($proc.HasExited) {
+            $timer.Stop()
+            $timer.Dispose()
+            try { $proc.WaitForExit() } catch { }
+
+            # Prefer the marker file the child wrote itself over $proc.ExitCode - see the comment
+            # above $exitCodeFile for why. Give the filesystem a brief moment in case the child's
+            # exit and this tick race each other.
+            $exitCode = $null
+            for ($attempt = 0; $attempt -lt 10 -and $null -eq $exitCode; $attempt++) {
+                if (Test-Path -LiteralPath $exitCodeFile) {
+                    $raw = (Get-Content -LiteralPath $exitCodeFile -Raw -ErrorAction SilentlyContinue).Trim()
+                    if ($raw -match '^-?\d+$') { $exitCode = [int]$raw }
+                }
+                if ($null -eq $exitCode) { Start-Sleep -Milliseconds 100 }
+            }
+            if ($null -eq $exitCode) { $exitCode = $proc.ExitCode }  # last-resort fallback
+
+            foreach ($b in $ButtonsToDisable) { $b.Enabled = $true }
+            $StatusLabel.Text = "Terminé (code de sortie $exitCode)."
+            $StatusLabel.ForeColor = if ($exitCode -eq 0) { [System.Drawing.Color]::ForestGreen } else { [System.Drawing.Color]::Firebrick }
+            try {
+                if ((Test-Path -LiteralPath $errFile) -and $exitCode -ne 0) {
+                    $errText = Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue
+                    if ($errText -and $errText -notmatch '^\s*#< CLIXML') {
+                        & $appendLine $LogBox "[STDERR] $errText"
+                    }
+                }
+            } catch { }
+            try { Remove-Item -LiteralPath $outFile, $errFile, $exitCodeFile -Force -ErrorAction SilentlyContinue } catch { }
+            if ($OnCompleted) { & $OnCompleted $exitCode }
+        }
+    }.GetNewClosure())
+    $timer.Start()
+}
+
+function Show-GuiConfirmDialog {
+    param([Parameter(Mandatory)][string]$ModeLabel, [Parameter(Mandatory)][string]$Domain)
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Confirmation requise"
+    $dlg.Size = New-Object System.Drawing.Size(480, 240)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = "ACTION DESTRUCTRICE : $ModeLabel`r`n`r`nDomaine : $Domain`r`n`r`nCeci va reinitialiser un mot de passe krbtgt et peut casser l'authentification Kerberos si mal utilise.`r`n`r`nTapez le FQDN du domaine pour confirmer :"
+    $lbl.ForeColor = [System.Drawing.Color]::Firebrick
+    $lbl.Location = New-Object System.Drawing.Point(15, 15)
+    $lbl.Size = New-Object System.Drawing.Size(440, 130)
+    $dlg.Controls.Add($lbl)
+
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Location = New-Object System.Drawing.Point(15, 150)
+    $tb.Size = New-Object System.Drawing.Size(440, 24)
+    $dlg.Controls.Add($tb)
+
+    $btnOk = New-Object System.Windows.Forms.Button
+    $btnOk.Text = "Confirmer"
+    $btnOk.Location = New-Object System.Drawing.Point(280, 180)
+    $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($btnOk)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = "Annuler"
+    $btnCancel.Location = New-Object System.Drawing.Point(375, 180)
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($btnCancel)
+
+    $dlg.AcceptButton = $btnOk
+    $dlg.CancelButton = $btnCancel
+
+    $result = $dlg.ShowDialog()
+    return ($result -eq [System.Windows.Forms.DialogResult]::OK -and $tb.Text -eq $Domain)
+}
+
+function Show-GuiMain {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = "krbrotator - KRBTGT Rotation Toolkit"
+    $form.Size = New-Object System.Drawing.Size(940, 800)
+    $form.StartPosition = "CenterScreen"
+    $form.MinimumSize = New-Object System.Drawing.Size(820, 650)
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Text = "KRBTGT ROTATION TOOLKIT"
+    $title.Font = New-Object System.Drawing.Font("Segoe UI", 16, [System.Drawing.FontStyle]::Bold)
+    $title.Location = New-Object System.Drawing.Point(15, 10)
+    $title.Size = New-Object System.Drawing.Size(500, 32)
+    $form.Controls.Add($title)
+
+    $subtitle = New-Object System.Windows.Forms.Label
+    $subtitle.Text = "Author: AYI NEDJIMI Consultants  -  procedure guidee, garde-fous de securite, double reset fiable"
+    $subtitle.ForeColor = [System.Drawing.Color]::DimGray
+    $subtitle.Location = New-Object System.Drawing.Point(15, 44)
+    $subtitle.Size = New-Object System.Drawing.Size(700, 18)
+    $form.Controls.Add($subtitle)
+
+    # --- Target group ---
+    $gbTarget = New-Object System.Windows.Forms.GroupBox
+    $gbTarget.Text = "Cible"
+    $gbTarget.Location = New-Object System.Drawing.Point(15, 70)
+    $gbTarget.Size = New-Object System.Drawing.Size(895, 110)
+    $form.Controls.Add($gbTarget)
+
+    $lblDomain = New-Object System.Windows.Forms.Label
+    $lblDomain.Text = "Domaine (FQDN)"
+    $lblDomain.Location = New-Object System.Drawing.Point(10, 25)
+    $lblDomain.Size = New-Object System.Drawing.Size(140, 20)
+    $gbTarget.Controls.Add($lblDomain)
+
+    $tbDomain = New-Object System.Windows.Forms.TextBox
+    $tbDomain.Text = $DomainFQDN
+    $tbDomain.Location = New-Object System.Drawing.Point(150, 22)
+    $tbDomain.Size = New-Object System.Drawing.Size(280, 24)
+    $gbTarget.Controls.Add($tbDomain)
+
+    $lblForest = New-Object System.Windows.Forms.Label
+    $lblForest.Text = "Foret (vide = domaine)"
+    $lblForest.Location = New-Object System.Drawing.Point(450, 25)
+    $lblForest.Size = New-Object System.Drawing.Size(150, 20)
+    $gbTarget.Controls.Add($lblForest)
+
+    $tbForest = New-Object System.Windows.Forms.TextBox
+    $tbForest.Text = $ForestFQDN
+    $tbForest.Location = New-Object System.Drawing.Point(600, 22)
+    $tbForest.Size = New-Object System.Drawing.Size(280, 24)
+    $gbTarget.Controls.Add($tbForest)
+
+    $lblScope = New-Object System.Windows.Forms.Label
+    $lblScope.Text = "Scope"
+    $lblScope.Location = New-Object System.Drawing.Point(10, 60)
+    $lblScope.Size = New-Object System.Drawing.Size(140, 20)
+    $gbTarget.Controls.Add($lblScope)
+
+    $cbScope = New-Object System.Windows.Forms.ComboBox
+    $cbScope.DropDownStyle = "DropDownList"
+    [void]$cbScope.Items.AddRange(@("AllRWDCs", "AllRODCs", "SpecificRODCs", "AllRWDCsAndRODCs"))
+    $cbScope.SelectedItem = $Scope
+    $cbScope.Location = New-Object System.Drawing.Point(150, 57)
+    $cbScope.Size = New-Object System.Drawing.Size(280, 24)
+    $gbTarget.Controls.Add($cbScope)
+
+    $lblRodc = New-Object System.Windows.Forms.Label
+    $lblRodc.Text = "RODC (separes par virgule)"
+    $lblRodc.Location = New-Object System.Drawing.Point(450, 60)
+    $lblRodc.Size = New-Object System.Drawing.Size(150, 20)
+    $gbTarget.Controls.Add($lblRodc)
+
+    $tbRodc = New-Object System.Windows.Forms.TextBox
+    $tbRodc.Text = if ($RODCList) { $RODCList -join "," } else { "" }
+    $tbRodc.Location = New-Object System.Drawing.Point(600, 57)
+    $tbRodc.Size = New-Object System.Drawing.Size(280, 24)
+    $tbRodc.Enabled = ($Scope -eq "SpecificRODCs")
+    $gbTarget.Controls.Add($tbRodc)
+
+    $cbScope.Add_SelectedIndexChanged({ $tbRodc.Enabled = ($cbScope.SelectedItem -eq "SpecificRODCs") })
+
+    # --- Common args builder, reads live values from the form each time it's called ---
+    $getBaseArgs = {
+        $baseArgs = [ordered]@{
+            DomainFQDN            = $tbDomain.Text.Trim()
+            ForestFQDN            = $tbForest.Text.Trim()
+            Scope                 = $cbScope.SelectedItem
+            NonInteractive        = $true
+            Json                  = $true
+            LogDirectory          = $LogDirectory
+            EnginePath            = $EnginePath
+            StateFile             = $StateFile
+            PeriodicStateFile     = $PeriodicStateFile
+            WaitHoursBetweenResets = $WaitHoursBetweenResets
+        }
+        if ($cbScope.SelectedItem -eq "SpecificRODCs" -and $tbRodc.Text.Trim()) {
+            $baseArgs["RODCList"] = ($tbRodc.Text -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        }
+        return $baseArgs
+    }
+
+    # --- Actions group ---
+    $gbActions = New-Object System.Windows.Forms.GroupBox
+    $gbActions.Text = "Actions"
+    $gbActions.Location = New-Object System.Drawing.Point(15, 190)
+    $gbActions.Size = New-Object System.Drawing.Size(895, 100)
+    $form.Controls.Add($gbActions)
+
+    $flowActions = New-Object System.Windows.Forms.FlowLayoutPanel
+    $flowActions.Dock = "Fill"
+    $flowActions.Padding = New-Object System.Windows.Forms.Padding(8)
+    $gbActions.Controls.Add($flowActions)
+
+    $script:GuiAllButtons = New-Object System.Collections.Generic.List[System.Windows.Forms.Button]
+
+    function New-ActionButton {
+        param([string]$Label, [string]$RunMode, [bool]$Destructive)
+        $btn = New-Object System.Windows.Forms.Button
+        $btn.Text = $Label
+        $btn.AutoSize = $true
+        $btn.Padding = New-Object System.Windows.Forms.Padding(6)
+        $btn.Margin = New-Object System.Windows.Forms.Padding(4)
+        if ($Destructive) { $btn.ForeColor = [System.Drawing.Color]::Firebrick }
+        $btn.Add_Click({
+            $args_ = & $getBaseArgs
+            $args_["Mode"] = $RunMode
+            if ($Destructive) {
+                if (-not (Show-GuiConfirmDialog -ModeLabel $RunMode -Domain $args_["DomainFQDN"])) { return }
+                $args_["Force"] = $true
+            }
+            Invoke-GuiChildAction -Arguments $args_ -LogBox $logBox -StatusLabel $statusLabel -ButtonsToDisable $script:GuiAllButtons.ToArray() -OnCompleted { Update-GuiStatus }
+        }.GetNewClosure())
+        $flowActions.Controls.Add($btn)
+        [void]$script:GuiAllButtons.Add($btn)
+        return $btn
+    }
+
+    [void](New-ActionButton -Label "1) Info"            -RunMode "Info"       -Destructive $false)
+    [void](New-ActionButton -Label "2) Canary"          -RunMode "Canary"     -Destructive $false)
+    [void](New-ActionButton -Label "3) Test WhatIf"     -RunMode "TestWhatIf" -Destructive $false)
+    [void](New-ActionButton -Label "4) Test Reset"      -RunMode "TestReset"  -Destructive $true)
+    [void](New-ActionButton -Label "5) Prod WhatIf"     -RunMode "ProdWhatIf" -Destructive $false)
+    [void](New-ActionButton -Label "6) Prod Reset"      -RunMode "ProdReset"  -Destructive $true)
+    [void](New-ActionButton -Label "7) Double Reset"    -RunMode "DoubleReset"-Destructive $true)
+    [void](New-ActionButton -Label "8) Golden Ticket monitor" -RunMode "Monitor" -Destructive $false)
+
+    # --- Periodic rotation group ---
+    $gbPeriodic = New-Object System.Windows.Forms.GroupBox
+    $gbPeriodic.Text = "Rotation periodique (recurrente, sans surveillance)"
+    $gbPeriodic.Location = New-Object System.Drawing.Point(15, 296)
+    $gbPeriodic.Size = New-Object System.Drawing.Size(895, 90)
+    $form.Controls.Add($gbPeriodic)
+
+    $lblInterval = New-Object System.Windows.Forms.Label
+    $lblInterval.Text = "Intervalle (jours)"
+    $lblInterval.Location = New-Object System.Drawing.Point(10, 28)
+    $lblInterval.Size = New-Object System.Drawing.Size(110, 20)
+    $gbPeriodic.Controls.Add($lblInterval)
+
+    $numInterval = New-Object System.Windows.Forms.NumericUpDown
+    $numInterval.Minimum = 7
+    $numInterval.Maximum = 3650
+    $numInterval.Value = [Math]::Max(7, [Math]::Min(3650, $RotationIntervalDays))
+    $numInterval.Location = New-Object System.Drawing.Point(130, 25)
+    $numInterval.Size = New-Object System.Drawing.Size(80, 24)
+    $gbPeriodic.Controls.Add($numInterval)
+
+    $lblTime = New-Object System.Windows.Forms.Label
+    $lblTime.Text = "Heure (HH:mm)"
+    $lblTime.Location = New-Object System.Drawing.Point(230, 28)
+    $lblTime.Size = New-Object System.Drawing.Size(110, 20)
+    $gbPeriodic.Controls.Add($lblTime)
+
+    $tbTime = New-Object System.Windows.Forms.TextBox
+    $tbTime.Text = $RotationTimeOfDay
+    $tbTime.Location = New-Object System.Drawing.Point(340, 25)
+    $tbTime.Size = New-Object System.Drawing.Size(70, 24)
+    $gbPeriodic.Controls.Add($tbTime)
+
+    $btnSchedule = New-Object System.Windows.Forms.Button
+    $btnSchedule.Text = "Activer"
+    $btnSchedule.Location = New-Object System.Drawing.Point(430, 23)
+    $btnSchedule.AutoSize = $true
+    $gbPeriodic.Controls.Add($btnSchedule)
+    [void]$script:GuiAllButtons.Add($btnSchedule)
+
+    $btnUnschedule = New-Object System.Windows.Forms.Button
+    $btnUnschedule.Text = "Desactiver"
+    $btnUnschedule.Location = New-Object System.Drawing.Point(510, 23)
+    $btnUnschedule.AutoSize = $true
+    $gbPeriodic.Controls.Add($btnUnschedule)
+    [void]$script:GuiAllButtons.Add($btnUnschedule)
+
+    $lblPeriodicStatus = New-Object System.Windows.Forms.Label
+    $lblPeriodicStatus.Text = "Etat: (rafraichir pour voir la planification actuelle)"
+    $lblPeriodicStatus.Location = New-Object System.Drawing.Point(10, 58)
+    $lblPeriodicStatus.Size = New-Object System.Drawing.Size(860, 20)
+    $lblPeriodicStatus.ForeColor = [System.Drawing.Color]::DimGray
+    $gbPeriodic.Controls.Add($lblPeriodicStatus)
+
+    function Update-GuiStatus {
+        try {
+            $info = Get-PeriodicRotationInfo
+            if ($info.taskExists) {
+                $lblPeriodicStatus.Text = "Etat: ACTIVE - domaine $($info.state.domain), tous les $($info.state.rotationIntervalDays) j a $($info.state.rotationTimeOfDay). Prochaine execution: $($info.nextRunLocal)"
+                $lblPeriodicStatus.ForeColor = [System.Drawing.Color]::ForestGreen
+            } else {
+                $lblPeriodicStatus.Text = "Etat: aucune rotation periodique planifiee."
+                $lblPeriodicStatus.ForeColor = [System.Drawing.Color]::DimGray
+            }
+        } catch {
+            $lblPeriodicStatus.Text = "Etat: impossible de recuperer la planification ($($_.Exception.Message))"
+            $lblPeriodicStatus.ForeColor = [System.Drawing.Color]::Firebrick
+        }
+    }
+
+    $btnSchedule.Add_Click({
+        $args_ = & $getBaseArgs
+        $args_["Mode"] = "ScheduleRotation"
+        $args_["RotationIntervalDays"] = [int]$numInterval.Value
+        $args_["RotationTimeOfDay"] = $tbTime.Text.Trim()
+        if (-not (Show-GuiConfirmDialog -ModeLabel "ScheduleRotation (recurrente, tous les $([int]$numInterval.Value) j)" -Domain $args_["DomainFQDN"])) { return }
+        $args_["Force"] = $true
+        Invoke-GuiChildAction -Arguments $args_ -LogBox $logBox -StatusLabel $statusLabel -ButtonsToDisable $script:GuiAllButtons.ToArray() -OnCompleted { Update-GuiStatus }
+    }.GetNewClosure())
+
+    $btnUnschedule.Add_Click({
+        $args_ = & $getBaseArgs
+        $args_["Mode"] = "UnscheduleRotation"
+        Invoke-GuiChildAction -Arguments $args_ -LogBox $logBox -StatusLabel $statusLabel -ButtonsToDisable $script:GuiAllButtons.ToArray() -OnCompleted { Update-GuiStatus }
+    }.GetNewClosure())
+
+    # --- Log group ---
+    $gbLog = New-Object System.Windows.Forms.GroupBox
+    $gbLog.Text = "Journal"
+    $gbLog.Location = New-Object System.Drawing.Point(15, 392)
+    $gbLog.Size = New-Object System.Drawing.Size(895, 330)
+    $gbLog.Anchor = "Top,Bottom,Left,Right"
+    $form.Controls.Add($gbLog)
+
+    $logBox = New-Object System.Windows.Forms.RichTextBox
+    $logBox.Dock = "Fill"
+    $logBox.ReadOnly = $true
+    $logBox.BackColor = [System.Drawing.Color]::FromArgb(12, 12, 12)
+    $logBox.ForeColor = [System.Drawing.Color]::Gainsboro
+    $logBox.Font = New-Object System.Drawing.Font("Consolas", 9.5)
+    $logBox.WordWrap = $false
+    $logBox.ScrollBars = "Both"
+    $gbLog.Controls.Add($logBox)
+
+    # --- Bottom bar ---
+    $statusLabel = New-Object System.Windows.Forms.Label
+    $statusLabel.Text = "Pret."
+    $statusLabel.Location = New-Object System.Drawing.Point(15, 730)
+    $statusLabel.Size = New-Object System.Drawing.Size(700, 20)
+    $statusLabel.Anchor = "Bottom,Left"
+    $form.Controls.Add($statusLabel)
+
+    $btnRefresh = New-Object System.Windows.Forms.Button
+    $btnRefresh.Text = "Rafraichir l'etat"
+    $btnRefresh.Location = New-Object System.Drawing.Point(760, 725)
+    $btnRefresh.AutoSize = $true
+    $btnRefresh.Anchor = "Bottom,Right"
+    $btnRefresh.Add_Click({ Update-GuiStatus })
+    $form.Controls.Add($btnRefresh)
+
+    Update-GuiStatus
+    [void]$form.ShowDialog()
 }
 
 #endregion
@@ -8777,14 +9409,19 @@ try {
     }
 
     if (-not $Mode -and -not $NonInteractive) {
-        # No mode specified and interactive -> TUI
+        # No mode specified and interactive -> graphical GUI by default, console TUI with -Tui
+        # (useful over SSH/RDP sessions or remoting consoles without a desktop).
         if (-not (Test-Path -LiteralPath $EnginePath)) {
             Write-Banner
             Write-Err "Engine script not found: $EnginePath"
             Stop-WrapperLog
             exit $script:ExitCodePreflightFailure
         }
-        Show-MainMenu
+        if ($Tui) {
+            Show-MainMenu
+        } else {
+            Show-GuiMain
+        }
         Stop-WrapperLog
         exit $script:ExitCodeSuccess
     }
