@@ -1,0 +1,12 @@
+# Runtime logs and the materialized engine cache are generated on first run - never commit them.
+Logs/
+*.log
+.engine-cache/
+
+# Local state file (contains rotation timestamps/domain info for the current run)
+rotation-state.json
+
+# OS/editor noise
+Thumbs.db
+.DS_Store
+*.swp
